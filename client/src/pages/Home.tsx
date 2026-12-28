@@ -2,18 +2,18 @@ import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { startLogin } from "@/const";
 import { ArrowLeft, Coins, Gift, History, LogIn, Settings2, Trophy } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { toast } from "sonner";
 import { CrashGame, ReactionGame, SlotsGame, WheelGame } from "../games/SimpleGames";
 import { BaccaratGame, BlackjackGame, RouletteGame } from "../games/TableGames";
 import { DiceGame, FishingGame, KenoGame } from "../games/ArcadeGames";
 import { AndarBaharGame, DragonTigerGame, MinesGame, PlinkoGame, TeenPattiGame } from "../games/ModernGames";
-import { CardMatchGame, CoinFlipGame, ColorWheelGame, DiceRollGame, FruitSlotsGame, HiLoDiceGame, HiLoGame, Keno80Game, LimboGame, Lucky7Game, NumberRushGame, SevenUpDownGame, SicBoGame, TargetShotGame, TowersGame, TreasureGame, WarGame } from "../games/ExpansionGames";
 import { DEFAULT_PUBLIC_GAME_SETTINGS, PublicSettingsProvider, type PublicGameSettings } from "../games/settings";
 import { PaymentsPanel } from "../components/PaymentsPanel";
+import { InstallPrompt } from "../components/InstallPrompt";
 
-type GameId = "crash" | "slots" | "fishing" | "wheel" | "reaction" | "roulette" | "blackjack" | "baccarat" | "dice" | "keno" | "mines" | "plinko" | "dragontiger" | "andarbahar" | "teenpatti" | "coinflip" | "hilo" | "sicbo" | "limbo" | "towers" | "keno80" | "war" | "sevenupdown" | "colorwheel" | "numberrush" | "diceroll" | "fruitslots" | "hilodice" | "cardmatch" | "treasure" | "targetshot" | "lucky7";
+type GameId = "crash" | "slots" | "fishing" | "wheel" | "reaction" | "roulette" | "blackjack" | "baccarat" | "dice" | "keno" | "mines" | "plinko" | "dragontiger" | "andarbahar" | "teenpatti";
 
 const GAMES: { id: GameId; name: string; icon: string; tag: string; desc: string; grad: string }[] = [
   { id: "crash", name: "Crash", icon: "🚀", tag: "HOT", desc: "Ride the rising multiplier and cash out in time.", grad: "from-rose-500/30 to-orange-500/10" },
@@ -31,23 +31,6 @@ const GAMES: { id: GameId; name: string; icon: string; tag: string; desc: string
   { id: "dragontiger", name: "Dragon Tiger", icon: "🐉", tag: "8:1", desc: "One card each — higher card wins, ties pay 8:1.", grad: "from-rose-500/30 to-amber-500/10" },
   { id: "andarbahar", name: "Andar Bahar", icon: "🃏", tag: "0.9:1", desc: "First card matching the joker rank wins its side.", grad: "from-sky-500/30 to-cyan-500/10" },
   { id: "teenpatti", name: "Teen Patti", icon: "🃏", tag: "TRIO", desc: "Three-card hands — Trio to High Card ranking.", grad: "from-amber-500/30 to-red-500/10" },
-  { id: "coinflip", name: "Coin Flip", icon: "🪙", tag: "1.95x", desc: "Heads or tails — call the flip.", grad: "from-yellow-500/30 to-amber-500/10" },
-  { id: "hilo", name: "Hi-Lo Cards", icon: "🃏", tag: "1.9x", desc: "Guess if the next card is higher or lower.", grad: "from-sky-500/30 to-blue-500/10" },
-  { id: "sicbo", name: "Sic Bo", icon: "🎲", tag: "8x", desc: "Three dice — bet big, small or exact.", grad: "from-red-500/30 to-rose-500/10" },
-  { id: "limbo", name: "Limbo", icon: "🎯", tag: "99x", desc: "Pick a target multiplier and beat the point.", grad: "from-violet-500/30 to-purple-500/10" },
-  { id: "towers", name: "Towers", icon: "🗼", tag: "CLIMB", desc: "Climb floors, dodge the trap tile.", grad: "from-teal-500/30 to-emerald-500/10" },
-  { id: "keno80", name: "Keno 80", icon: "🔢", tag: "800x", desc: "Pick up to 10 numbers from 1–80.", grad: "from-cyan-500/30 to-sky-500/10" },
-  { id: "war", name: "Card War", icon: "⚔️", tag: "1.95x", desc: "Your card vs the dealer — higher wins.", grad: "from-orange-500/30 to-amber-500/10" },
-  { id: "sevenupdown", name: "7 Up Down", icon: "🎲", tag: "2x", desc: "Under 7, exactly 7, or over 7.", grad: "from-lime-500/30 to-green-500/10" },
-  { id: "colorwheel", name: "Color Wheel", icon: "🎡", tag: "2x", desc: "Red, black or the rare green.", grad: "from-fuchsia-500/30 to-pink-500/10" },
-  { id: "numberrush", name: "Number Rush", icon: "🏁", tag: "10x", desc: "Call the exact number 1–10.", grad: "from-indigo-500/30 to-violet-500/10" },
-  { id: "diceroll", name: "Dice Roll", icon: "⚀", tag: "6x", desc: "Exact number or over/under 3.5.", grad: "from-slate-500/30 to-slate-700/10" },
-  { id: "fruitslots", name: "Fruit Slots", icon: "🍒", tag: "50x", desc: "Three fruity reels, juicy payouts.", grad: "from-pink-500/30 to-rose-500/10" },
-  { id: "hilodice", name: "Hi-Lo Dice", icon: "🎲", tag: "2x", desc: "Low (1–2), mid (3–4) or high (5–6).", grad: "from-emerald-500/30 to-teal-500/10" },
-  { id: "cardmatch", name: "Card Match", icon: "🂡", tag: "1.95x", desc: "Guess red or black before the draw.", grad: "from-rose-500/30 to-red-500/10" },
-  { id: "treasure", name: "Treasure Dig", icon: "💎", tag: "10x", desc: "Dig for gems on a 3×3 grid.", grad: "from-amber-500/30 to-yellow-500/10" },
-  { id: "targetshot", name: "Target Shot", icon: "🎯", tag: "99x", desc: "Set a target, hit above the point.", grad: "from-blue-500/30 to-indigo-500/10" },
-  { id: "lucky7", name: "Lucky 7", icon: "7️⃣", tag: "25x", desc: "Three digits — chase the lucky combo.", grad: "from-violet-500/30 to-fuchsia-500/10" },
 ];
 
 export default function Home() {
@@ -59,6 +42,8 @@ export default function Home() {
   const meQ = trpc.auth.me.useQuery(undefined, { refetchOnWindowFocus: false });
   const rulesQ = trpc.games.rules.useQuery(undefined, { refetchOnWindowFocus: false });
   const rules = rulesQ.data ?? DEFAULT_PUBLIC_GAME_SETTINGS;
+  const disabledGames = rules.disabledGames ?? [];
+  const visibleGames = GAMES.filter((g) => !disabledGames.includes(g.id));
   const walletQ = trpc.games.wallet.useQuery(undefined, { enabled: !!meQ.data, refetchOnWindowFocus: false });
   const historyQ = trpc.games.history.useQuery({ limit: 30 }, { enabled: !!meQ.data && showHistory });
   const refillMut = trpc.games.refill.useMutation();
@@ -81,6 +66,11 @@ export default function Home() {
   };
 
   const game = GAMES.find((g) => g.id === active);
+  const activeDisabled = !!active && disabledGames.includes(active);
+
+  useEffect(() => {
+    if (activeDisabled) setLocation("/");
+  }, [activeDisabled, setLocation]);
 
   return (
     <PublicSettingsProvider value={rules}>
@@ -122,17 +112,22 @@ export default function Home() {
                 <div className="text-6xl">🎮</div>
                 <h2 className="mt-3 text-2xl font-black">Welcome to Ayan Play!</h2>
                 <p className="mx-auto mt-2 max-w-md text-sm text-slate-300">
-                  Play 32 distinct games with real-rule-inspired gameplay using virtual points only. Sign in to receive <b className="text-amber-300">{rules.startingBalance.toLocaleString()} free points</b> — no deposits, no real money, just for fun.
+                  Play 15 distinct games with real-rule-inspired gameplay using virtual points only. Sign in to receive <b className="text-amber-300">{rules.startingBalance.toLocaleString()} free points</b> — no deposits, no real money, just for fun.
                 </p>
                 <Button onClick={() => startLogin()} className="mt-4 h-13 rounded-2xl bg-amber-400 px-8 py-3 text-base font-black text-slate-950 hover:bg-amber-300">
                   <LogIn className="mr-2 h-5 w-5" /> Sign in for {rules.startingBalance.toLocaleString()} points
                 </Button>
-                <p className="mt-3 text-xs text-slate-400">New here? Create a free account on the sign-in page — it takes a minute.</p>
+                <p className="mt-3 text-xs text-slate-400">If sign-in does not work here, open this page in a new browser tab.</p>
               </div>
               <LobbyGrid onPick={() => startLogin()} loggedIn={false} settings={rules} />
             </div>
           ) : active ? (
             <div className="space-y-3">
+              {activeDisabled && (
+                <div role="alert" className="rounded-2xl border border-rose-400/30 bg-rose-500/10 p-4 text-sm text-rose-200">
+                  This game is temporarily turned off by the owner. Returning to the lobby…
+                </div>
+              )}
               {walletQ.data?.canRefill && (
                 <button type="button" onClick={refill} disabled={refillMut.isPending} className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-400 to-orange-500 py-3 font-black text-slate-950 hover:brightness-110 disabled:opacity-60">
                   <Gift className="h-5 w-5" /> Claim +{rules.refillAmount.toLocaleString()} free points
@@ -156,26 +151,10 @@ export default function Home() {
               {active === "dragontiger" && <DragonTigerGame balance={balance} onBalance={onBalance} />}
               {active === "andarbahar" && <AndarBaharGame balance={balance} onBalance={onBalance} />}
               {active === "teenpatti" && <TeenPattiGame balance={balance} onBalance={onBalance} />}
-              {active === "coinflip" && <CoinFlipGame balance={balance} onBalance={onBalance} />}
-              {active === "hilo" && <HiLoGame balance={balance} onBalance={onBalance} />}
-              {active === "sicbo" && <SicBoGame balance={balance} onBalance={onBalance} />}
-              {active === "limbo" && <LimboGame balance={balance} onBalance={onBalance} />}
-              {active === "towers" && <TowersGame balance={balance} onBalance={onBalance} />}
-              {active === "keno80" && <Keno80Game balance={balance} onBalance={onBalance} />}
-              {active === "war" && <WarGame balance={balance} onBalance={onBalance} />}
-              {active === "sevenupdown" && <SevenUpDownGame balance={balance} onBalance={onBalance} />}
-              {active === "colorwheel" && <ColorWheelGame balance={balance} onBalance={onBalance} />}
-              {active === "numberrush" && <NumberRushGame balance={balance} onBalance={onBalance} />}
-              {active === "diceroll" && <DiceRollGame balance={balance} onBalance={onBalance} />}
-              {active === "fruitslots" && <FruitSlotsGame balance={balance} onBalance={onBalance} />}
-              {active === "hilodice" && <HiLoDiceGame balance={balance} onBalance={onBalance} />}
-              {active === "cardmatch" && <CardMatchGame balance={balance} onBalance={onBalance} />}
-              {active === "treasure" && <TreasureGame balance={balance} onBalance={onBalance} />}
-              {active === "targetshot" && <TargetShotGame balance={balance} onBalance={onBalance} />}
-              {active === "lucky7" && <Lucky7Game balance={balance} onBalance={onBalance} />}
             </div>
           ) : (
             <div className="space-y-4">
+              <InstallPrompt />
               <div className="rounded-3xl border border-white/10 bg-gradient-to-r from-indigo-600/40 to-amber-500/20 p-5">
                 <p className="text-sm text-slate-300">Welcome, <b className="text-white">{meQ.data.name ?? "Player"}</b> 👋</p>
                 <div className="mt-1 flex items-end gap-2">
@@ -217,7 +196,7 @@ export default function Home() {
 
               <PaymentsPanel onBalance={onBalance} />
 
-              <LobbyGrid onPick={(id) => setLocation(`/games/${id}`)} loggedIn settings={rules} />
+              <LobbyGrid games={visibleGames} onPick={(id) => setLocation(`/games/${id}`)} loggedIn settings={rules} />
             </div>
           )}
         </main>
@@ -231,12 +210,12 @@ export default function Home() {
   );
 }
 
-function LobbyGrid({ onPick, loggedIn, settings }: { onPick: (id: GameId) => void; loggedIn: boolean; settings: PublicGameSettings }) {
+function LobbyGrid({ games = GAMES, onPick, loggedIn, settings }: { games?: typeof GAMES; onPick: (id: GameId) => void; loggedIn: boolean; settings: PublicGameSettings }) {
   return (
     <div>
-      <h2 className="mb-2 text-base font-black">🎲 Choose a game <span className="text-xs font-normal text-slate-400">(32 games)</span></h2>
+      <h2 className="mb-2 text-base font-black">🎲 Choose a game <span className="text-xs font-normal text-slate-400">({games.length} games)</span></h2>
       <div className="grid grid-cols-2 gap-3">
-        {GAMES.map((g) => (
+        {games.map((g) => (
           <button key={g.id} type="button" onClick={() => onPick(g.id)}
             className={`group relative overflow-hidden rounded-3xl border border-white/10 bg-gradient-to-br ${g.grad} p-4 text-left transition hover:border-amber-300/50 hover:brightness-125`}>
             <span className="absolute right-3 top-3 rounded-full bg-amber-400 px-2 py-0.5 text-[10px] font-black text-slate-950">{g.id === "fishing" ? `${settings.fishingSessionSeconds}s` : g.tag}</span>

@@ -3,6 +3,18 @@ import { z } from "zod";
 import { arcadeSettings } from "../../drizzle/schema";
 import { getDb } from "../db";
 
+/** All playable game keys (15 lobby games + 17 expansion games = 32). */
+export const GAME_IDS = [
+  "crash", "slots", "fishing", "wheel", "reaction", "roulette", "blackjack", "baccarat",
+  "dice", "keno", "mines", "plinko", "dragontiger", "andarbahar", "teenpatti",
+  "coinflip", "hilo", "sicbo", "limbo", "towers", "keno80", "war", "sevenupdown",
+  "colorwheel", "numberrush", "diceroll", "fruitslots", "hilodice", "cardmatch",
+  "treasure", "targetshot", "lucky7",
+] as const;
+export type GameId = (typeof GAME_IDS)[number];
+
+const gameIdSchema = z.enum(GAME_IDS);
+
 export const arcadeSettingsSchema = z.object({
   startingBalance: z.number().int().min(100).max(100_000),
   minStake: z.number().int().min(1).max(1_000),
@@ -12,6 +24,8 @@ export const arcadeSettingsSchema = z.object({
   fishingSessionSeconds: z.number().int().min(15).max(90),
   animationSpeed: z.number().min(0.5).max(1.5),
   profitFactor: z.number().min(0.5).max(1.5),
+  /** Games the owner has switched off. Empty = every game enabled. Older stored settings without this field default to []. */
+  disabledGames: z.array(gameIdSchema).max(GAME_IDS.length).default([]),
 }).strict().superRefine((value, ctx) => {
   if (value.maxStake < value.minStake) {
     ctx.addIssue({ code: "custom", path: ["maxStake"], message: "Maximum stake must be at least the minimum stake." });
@@ -29,7 +43,18 @@ export const DEFAULT_ARCADE_SETTINGS: ArcadeSettings = {
   fishingSessionSeconds: 30,
   animationSpeed: 1,
   profitFactor: 1,
+  disabledGames: [],
 };
+
+export function isGameEnabled(settings: ArcadeSettings, game: string): boolean {
+  return !(settings.disabledGames ?? []).includes(game as GameId);
+}
+
+export function assertGameEnabled(settings: ArcadeSettings, game: string): void {
+  if (!isGameEnabled(settings, game)) {
+    throw new Error("This game is temporarily turned off by the owner. Please try another game.");
+  }
+}
 
 export async function getArcadeSettings(): Promise<ArcadeSettings> {
   const db = await getDb();
@@ -59,6 +84,7 @@ export async function getArcadeSettingsForAdmin() {
 
 export async function saveArcadeSettings(input: unknown, updatedBy: number) {
   const settings = arcadeSettingsSchema.parse(input);
+  settings.disabledGames = [...new Set(settings.disabledGames ?? [])];
   const db = await getDb();
   if (!db) throw new Error("Database is not available");
   await db.insert(arcadeSettings).values({

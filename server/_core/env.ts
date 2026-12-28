@@ -1,19 +1,16 @@
-// Runtime configuration, read at use time so tests and local tooling can
-// stub values without rebuilding. Only these three values are required to
-// run the app on your own server; see .env.example.
+// Platform values are read at use time. See the Webdev service/authentication skills.
 export const ENV = {
-  get databaseUrl() {
-    return process.env.DATABASE_URL ?? "";
-  },
-  /** Long random secret used by Better Auth to sign session cookies. */
-  get betterAuthSecret() {
-    return process.env.BETTER_AUTH_SECRET ?? "";
-  },
-  /** Public origin of the app, e.g. https://ayanplay.example.com (no trailing slash). */
-  get appUrl() {
-    return (process.env.APP_URL ?? "").replace(/\/+$/, "");
-  },
-  get isProduction() {
-    return process.env.NODE_ENV === "production";
-  },
+  get appId() { return process.env.MANUS_PROJECT_ID ?? ""; },
+  get cookieSecret() { return process.env.MANUS_JWT_SECRET ?? ""; },
+  get databaseUrl() { return process.env.DATABASE_URL ?? ""; },
+  get betterAuthSecret() { return process.env.BETTER_AUTH_SECRET ?? process.env.MANUS_JWT_SECRET ?? ""; },
+  get betterAuthUrl() { return process.env.BETTER_AUTH_URL ?? ""; },
+  get ownerAdminEmail() { return (process.env.OWNER_ADMIN_EMAIL ?? "ayanahmedhasan9@gmail.com").trim().toLowerCase(); },
+  get ownerAdminHandle() { return (process.env.OWNER_ADMIN_HANDLE ?? "33228800A").trim().toLowerCase(); },
+  get oAuthServerUrl() { return process.env.MANUS_OAUTH_API_URL ?? ""; },
+  // Preserve the legacy hint when supplied; otherwise roles remain application data.
+  get ownerOpenId() { return process.env.OWNER_OPEN_ID ?? ""; },
+  get isProduction() { return process.env.NODE_ENV === "production"; },
+  get forgeApiUrl() { return process.env.MANUS_API_URL ?? ""; },
+  get forgeApiKey() { return process.env.MANUS_API_KEY ?? ""; },
 };

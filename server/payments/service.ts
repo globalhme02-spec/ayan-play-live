@@ -1,7 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import { sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { paymentAuditLog, paymentLedger, paymentRequests, wallets } from "../../drizzle/schema";
+import { paymentAuditLog, paymentLedger, paymentRequests, walletLedger, wallets } from "../../drizzle/schema";
 import { getArcadeSettings } from "../games/settings";
 
 /**
@@ -11,10 +11,11 @@ import { getArcadeSettings } from "../games/settings";
  * - Points stay virtual. This service only records a manual review request;
  *   no money is collected or paid out by the app, and no payment provider,
  *   personal number, PIN/OTP or document data is stored anywhere.
- * - A wallet balance changes ONLY when an admin approves a request.
+ * - Deposits change a wallet only on approval; withdrawals reserve virtual
+ *   points at submission and either complete or reverse that hold on review.
  * - Approval/rejection is an atomic compare-and-set on status='PENDING'
- *   inside one DB transaction together with the wallet delta, the ledger
- *   entry and the audit row, so double-approve cannot double-apply.
+ *   inside one DB transaction together with the wallet/payment ledger and
+ *   audit row, so double-review cannot double-apply.
  */
 
 export type PaymentType = "DEPOSIT" | "WITHDRAW";
@@ -78,16 +79,33 @@ export async function submitPaymentRequest(userId: number, input: SubmitPaymentI
     throw new PaymentError("BAD_REQUEST", "Unsupported channel.");
   }
   try {
-    const [result] = await db.insert(paymentRequests).values({
-      userId,
-      type: input.type,
-      channel: input.channel,
-      amountPoints: input.amountPoints,
-      trxId,
-      note: input.note ? input.note.trim().slice(0, 200) || null : null,
-      status: "PENDING",
+    return await db.transaction(async (tx) => {
+      const [result] = await tx.insert(paymentRequests).values({
+        userId,
+        type: input.type,
+        channel: input.channel,
+        amountPoints: input.amountPoints,
+        trxId,
+        note: input.note ? input.note.trim().slice(0, 200) || null : null,
+        fundsLocked: input.type === "WITHDRAW" ? 1 : 0,
+        status: "PENDING",
+      });
+      const id = (result as { insertId?: number }).insertId ?? null;
+      if (input.type === "WITHDRAW") {
+        const updated = await tx.update(wallets)
+          .set({ balance: sql`${wallets.balance} - ${input.amountPoints}` })
+          .where(and(eq(wallets.userId, userId), sql`${wallets.balance} >= ${input.amountPoints}`));
+        if (affectedRows(updated) !== 1) {
+          throw new PaymentError("INSUFFICIENT_BALANCE", "Not enough virtual points to place this cash-out hold.");
+        }
+        const rows = await tx.select().from(wallets).where(eq(wallets.userId, userId)).limit(1);
+        await tx.insert(walletLedger).values({
+          userId, entryType: "LOCK", amountPoints: input.amountPoints,
+          balanceAfter: rows[0]?.balance ?? 0, reference: trxId, note: "Cash-out hold pending owner review",
+        });
+      }
+      return { id, trxId, status: "PENDING" as const, fundsLocked: input.type === "WITHDRAW" };
     });
-    return { id: (result as { insertId?: number }).insertId ?? null, trxId, status: "PENDING" as const };
   } catch (error) {
     if (isDuplicateEntry(error)) {
       throw new PaymentError("CONFLICT", "This TrxID/reference has already been submitted. Duplicate references are blocked.");
@@ -147,7 +165,7 @@ export async function reviewPaymentRequest(
     // Atomic compare-and-set: only one reviewer (or one retry) can win.
     const claimed = await tx
       .update(paymentRequests)
-      .set({ status: nextStatus, reviewedBy: adminUserId, reviewedAt: new Date(), reviewNote: cleanNote })
+      .set({ status: nextStatus, fundsLocked: 0, reviewedBy: adminUserId, reviewedAt: new Date(), reviewNote: cleanNote })
       .where(and(eq(paymentRequests.id, requestId), eq(paymentRequests.status, "PENDING")));
     if (affectedRows(claimed) !== 1) {
       throw new PaymentError("CONFLICT", "This request was already processed by another review. Refresh and try again.");
@@ -173,16 +191,28 @@ export async function reviewPaymentRequest(
           .where(eq(wallets.id, wallet.id));
         if (affectedRows(updated) !== 1) throw new Error("Wallet update failed while approving deposit.");
         balanceAfter = wallet.balance + request.amountPoints;
+        await tx.insert(walletLedger).values({
+          userId: request.userId, entryType: "CREDIT", amountPoints: request.amountPoints,
+          balanceAfter, reference: request.trxId, note: "Approved manual review credit",
+        });
       } else {
-        const updated = await tx
-          .update(wallets)
-          .set({ balance: sql`${wallets.balance} - ${request.amountPoints}` })
-          .where(and(eq(wallets.id, wallet.id), sql`${wallets.balance} >= ${request.amountPoints}`));
-        if (affectedRows(updated) !== 1) {
-          // Rolls back the status claim too: the request stays PENDING for the admin to reject.
-          throw new PaymentError("INSUFFICIENT_BALANCE", "The player no longer has enough points for this withdrawal. Reject the request instead.");
+        if (!request.fundsLocked) {
+          const updated = await tx
+            .update(wallets)
+            .set({ balance: sql`${wallets.balance} - ${request.amountPoints}` })
+            .where(and(eq(wallets.id, wallet.id), sql`${wallets.balance} >= ${request.amountPoints}`));
+          if (affectedRows(updated) !== 1) {
+            throw new PaymentError("INSUFFICIENT_BALANCE", "The player no longer has enough points for this withdrawal. Reject the request instead.");
+          }
+          balanceAfter = wallet.balance - request.amountPoints;
+          await tx.insert(walletLedger).values({
+            userId: request.userId, entryType: "DEBIT", amountPoints: request.amountPoints,
+            balanceAfter, reference: request.trxId, note: "Approved legacy withdrawal debit",
+          });
+        } else {
+          // The points were already removed and recorded as LOCK at submission.
+          balanceAfter = wallet.balance;
         }
-        balanceAfter = wallet.balance - request.amountPoints;
       }
 
       await tx.insert(paymentLedger).values({
@@ -193,6 +223,18 @@ export async function reviewPaymentRequest(
         balanceAfter: balanceAfter ?? wallet.balance,
         trxId: request.trxId,
       });
+    } else if (request.type === "WITHDRAW" && request.fundsLocked) {
+      const updated = await tx
+        .update(wallets)
+        .set({ balance: sql`${wallets.balance} + ${request.amountPoints}` })
+        .where(eq(wallets.userId, request.userId));
+      if (affectedRows(updated) !== 1) throw new Error("Wallet update failed while reversing the cash-out hold.");
+      const restored = await tx.select().from(wallets).where(eq(wallets.userId, request.userId)).limit(1);
+      await tx.insert(walletLedger).values({
+        userId: request.userId, entryType: "UNLOCK", amountPoints: request.amountPoints,
+        balanceAfter: restored[0]?.balance ?? 0, reference: request.trxId, note: "Rejected cash-out hold reversed",
+      });
+      balanceAfter = restored[0]?.balance ?? 0;
     }
 
     await tx.insert(paymentAuditLog).values({

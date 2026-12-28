@@ -1,13 +1,14 @@
 import { Button } from "@/components/ui/button";
 import { trpc } from "@/lib/trpc";
-import { ArrowLeft, Check, Landmark, LockKeyhole, Save, RotateCcw, Settings2, X } from "lucide-react";
+import { ArrowLeft, Ban, Check, Gamepad2, Landmark, LockKeyhole, RotateCcw, Save, Settings2, Users, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useLocation } from "wouter";
 import { toast } from "sonner";
 import { startLogin } from "@/const";
-import { DEFAULT_PUBLIC_GAME_SETTINGS, type PublicGameSettings } from "../games/settings";
+import { DEFAULT_PUBLIC_GAME_SETTINGS, GAME_IDS, type GameId, type PublicGameSettings } from "../games/settings";
 
-type FieldKey = keyof PublicGameSettings;
+type NumericFieldKey = Exclude<keyof PublicGameSettings, "disabledGames">;
+type FieldKey = NumericFieldKey;
 type FieldDefinition = {
   key: FieldKey;
   label: string;
@@ -231,6 +232,205 @@ function PaymentReviews() {
   );
 }
 
+const ADMIN_ACTION_LABELS: Record<string, string> = {
+  USER_SUSPENDED: "Suspended",
+  USER_UNSUSPENDED: "Re-activated",
+  BALANCE_ADJUSTED: "Balance adjusted",
+  ACCOUNT_RESET: "Account reset",
+};
+
+function UsersPanel({ currentUserId }: { currentUserId: number }) {
+  const utils = trpc.useUtils();
+  const [search, setSearch] = useState("");
+  const [amounts, setAmounts] = useState<Record<number, string>>({});
+  const [confirmResetId, setConfirmResetId] = useState<number | null>(null);
+  const listQ = trpc.admin.users.list.useQuery(undefined, { refetchOnWindowFocus: false });
+  const auditQ = trpc.admin.users.audit.useQuery(undefined, { refetchOnWindowFocus: false });
+
+  const done = async (message: string) => {
+    toast.success(message);
+    await utils.admin.users.list.invalidate();
+    await utils.admin.users.audit.invalidate();
+    await utils.games.wallet.invalidate();
+  };
+  const statusMut = trpc.admin.users.setStatus.useMutation({
+    onSuccess: (r) => done(r.status === "suspended" ? "Account suspended — the player is signed out everywhere." : "Account re-activated."),
+    onError: (e) => toast.error(e.message),
+  });
+  const adjustMut = trpc.admin.users.adjustBalance.useMutation({
+    onSuccess: (r) => done(`Balance adjusted by ${r.deltaPoints > 0 ? "+" : ""}${r.deltaPoints.toLocaleString()} pts. New balance: ${r.balanceAfter.toLocaleString()} pts.`),
+    onError: (e) => toast.error(e.message),
+  });
+  const resetMut = trpc.admin.users.resetAccount.useMutation({
+    onSuccess: (r) => { setConfirmResetId(null); done(`Account reset. Balance is now ${r.balanceAfter.toLocaleString()} pts.`); },
+    onError: (e) => toast.error(e.message),
+  });
+  const busy = statusMut.isPending || adjustMut.isPending || resetMut.isPending;
+
+  const applyAdjust = (userId: number) => {
+    const raw = Number((amounts[userId] ?? "").replace(/,/g, ""));
+    if (!Number.isInteger(raw) || raw === 0) { toast.error("Enter a whole adjustment amount (negative to deduct, not zero)."); return; }
+    adjustMut.mutate({ userId, deltaPoints: raw });
+  };
+
+  const q = search.trim().toLowerCase();
+  const rows = (listQ.data ?? []).filter((u) =>
+    !q || String(u.id).includes(q) || (u.name ?? "").toLowerCase().includes(q) || (u.email ?? "").toLowerCase().includes(q));
+
+  return (
+    <section className="space-y-3 rounded-3xl border border-white/10 bg-white/[0.035] p-4 sm:p-5" aria-labelledby="users-title">
+      <div className="flex items-start gap-3">
+        <div className="rounded-2xl bg-sky-400/15 p-3 text-sky-200"><Users className="h-5 w-5" /></div>
+        <div>
+          <h2 id="users-title" className="text-lg font-black text-white">Players & accounts</h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-400">
+            Suspend blocks sign-in immediately; re-activate restores it. Manual adjustment (positive = add, negative = deduct)
+            writes an append-only ledger row and audit entry in the same transaction. Reset restores the starting balance,
+            clears the daily-refill lock and any open hand, and re-activates the account — game history and the audit trail are kept.
+          </p>
+        </div>
+      </div>
+      <input
+        type="search"
+        value={search}
+        onChange={(e) => setSearch(e.currentTarget.value)}
+        placeholder="Search by player #, name or email…"
+        aria-label="Search players"
+        className="h-11 w-full rounded-xl border border-white/15 bg-slate-900 px-3 text-sm text-white outline-none focus:border-amber-300"
+      />
+      {listQ.isPending ? <p className="text-sm text-slate-400">Loading players…</p>
+        : listQ.isError ? <div role="alert" className="rounded-2xl border border-rose-400/30 bg-rose-500/10 p-4 text-sm text-rose-200">Could not load players: {listQ.error.message}</div>
+        : !rows.length ? <p className="rounded-2xl border border-white/10 bg-slate-950/40 p-4 text-sm text-slate-400">No players match.</p>
+        : (
+          <ul className="space-y-2">
+            {rows.map((u) => {
+              const isSelf = u.id === currentUserId;
+              const isAdminAccount = u.role === "admin";
+              return (
+                <li key={u.id} className="rounded-2xl border border-white/10 bg-slate-950/50 p-4">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <b className="text-white">{u.name ?? `Player #${u.id}`}</b>
+                      <span className="block truncate text-xs text-slate-400">{u.email ?? "—"} · #{u.id}{isSelf ? " · you" : ""}</span>
+                      <span className="block text-[11px] tabular-nums text-slate-500">
+                        {u.balance.toLocaleString()} pts · joined {new Date(u.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap gap-1.5">
+                      <span className={`rounded-full border px-2.5 py-1 text-[10px] font-black tracking-wide ${u.status === "suspended" ? "border-rose-300/30 bg-rose-400/15 text-rose-200" : "border-emerald-300/30 bg-emerald-400/15 text-emerald-200"}`}>
+                        {u.status.toUpperCase()}
+                      </span>
+                      {isAdminAccount && <span className="rounded-full border border-amber-300/30 bg-amber-400/15 px-2.5 py-1 text-[10px] font-black tracking-wide text-amber-200">ADMIN</span>}
+                    </div>
+                  </div>
+                  {!isAdminAccount && (
+                    <>
+                      <div className="mt-3 grid gap-2 sm:grid-cols-[1fr_auto_auto_auto]">
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          value={amounts[u.id] ?? ""}
+                          onChange={(e) => setAmounts((c) => ({ ...c, [u.id]: e.currentTarget.value }))}
+                          placeholder="Adjustment pts (e.g. 500 or -200)"
+                          aria-label={`Balance adjustment for player ${u.id}`}
+                          className="h-10 rounded-xl border border-white/15 bg-slate-900 px-3 text-sm text-white outline-none focus:border-amber-300"
+                        />
+                        <Button type="button" size="sm" disabled={busy} onClick={() => applyAdjust(u.id)} className="rounded-xl bg-sky-400 font-bold text-slate-950 hover:bg-sky-300 disabled:opacity-50">Adjust</Button>
+                        {u.status === "suspended" ? (
+                          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => statusMut.mutate({ userId: u.id, status: "active" })} className="rounded-xl border-emerald-300/40 bg-emerald-500/10 font-bold text-emerald-100 hover:bg-emerald-500/20 disabled:opacity-50">Re-activate</Button>
+                        ) : (
+                          <Button type="button" size="sm" variant="outline" disabled={busy || isSelf} onClick={() => statusMut.mutate({ userId: u.id, status: "suspended" })} className="rounded-xl border-rose-300/40 bg-rose-500/10 font-bold text-rose-100 hover:bg-rose-500/20 disabled:opacity-50">
+                            <Ban className="mr-1 h-3.5 w-3.5" /> Suspend
+                          </Button>
+                        )}
+                        {confirmResetId === u.id ? (
+                          <span className="flex gap-1.5">
+                            <Button type="button" size="sm" disabled={busy} onClick={() => resetMut.mutate({ userId: u.id })} className="rounded-xl bg-rose-400 font-bold text-slate-950 hover:bg-rose-300 disabled:opacity-50">Confirm reset</Button>
+                            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setConfirmResetId(null)} className="rounded-xl border-white/15 text-white disabled:opacity-50">Cancel</Button>
+                          </span>
+                        ) : (
+                          <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => setConfirmResetId(u.id)} className="rounded-xl border-white/15 bg-white/5 font-bold text-white hover:bg-white/10 disabled:opacity-50">Reset account</Button>
+                        )}
+                      </div>
+                      {confirmResetId === u.id && (
+                        <p role="alert" className="mt-2 text-xs text-rose-200">Reset returns this wallet to the starting balance and clears the refill lock and open hand. This cannot be undone silently — it is written to the audit log.</p>
+                      )}
+                    </>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      <div>
+        <h3 className="text-sm font-black text-white">Recent account audit trail</h3>
+        {auditQ.isPending ? <p className="mt-2 text-sm text-slate-400">Loading audit log…</p>
+          : auditQ.isError ? <p role="alert" className="mt-2 text-sm text-rose-300">Could not load audit log: {auditQ.error.message}</p>
+          : !auditQ.data?.length ? <p className="mt-2 text-sm text-slate-400">No account actions yet.</p>
+          : (
+            <ul className="mt-2 divide-y divide-white/5">
+              {auditQ.data.slice(0, 15).map((a) => (
+                <li key={a.id} className="flex items-center justify-between gap-3 py-2 text-sm">
+                  <span className="text-slate-300">
+                    <b className="text-sky-200">{ADMIN_ACTION_LABELS[a.action] ?? a.action}</b>
+                    <span className="block text-xs tabular-nums text-slate-400">
+                      Player #{a.targetUserId}{a.amountPoints !== 0 ? ` · ${a.amountPoints > 0 ? "+" : ""}${a.amountPoints.toLocaleString()} pts` : ""}
+                      {a.balanceAfter != null ? ` · balance ${a.balanceAfter.toLocaleString()} pts` : ""} · by admin #{a.actorUserId}
+                      {a.note ? ` · ${a.note}` : ""}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[10px] text-slate-500">{new Date(a.createdAt).toLocaleString()}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+      </div>
+    </section>
+  );
+}
+
+function GamesPanel({
+  disabledGames,
+  onToggle,
+}: {
+  disabledGames: GameId[];
+  onToggle: (id: GameId, enabled: boolean) => void;
+}) {
+  return (
+    <section className="space-y-3 rounded-3xl border border-white/10 bg-white/[0.035] p-4 sm:p-5" aria-labelledby="games-title">
+      <div className="flex items-start gap-3">
+        <div className="rounded-2xl bg-violet-400/15 p-3 text-violet-200"><Gamepad2 className="h-5 w-5" /></div>
+        <div>
+          <h2 id="games-title" className="text-lg font-black text-white">Games on / off</h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-400">
+            Turning a game off blocks new rounds on the server (already-running rounds can finish) and removes it from the player lobby.
+            Changes apply when you press “Save settings” below.
+          </p>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {GAME_IDS.map((id) => {
+          const off = disabledGames.includes(id);
+          return (
+            <button
+              key={id}
+              type="button"
+              role="switch"
+              aria-checked={!off}
+              aria-label={`${id} ${off ? "off" : "on"}`}
+              onClick={() => onToggle(id, off)}
+              className={`rounded-xl border px-3 py-2.5 text-left text-sm font-bold capitalize transition ${off ? "border-rose-300/30 bg-rose-500/10 text-rose-200" : "border-emerald-300/25 bg-emerald-500/[0.07] text-emerald-100 hover:border-emerald-300/50"}`}
+            >
+              {id}
+              <span className="block text-[10px] font-black tracking-wide opacity-80">{off ? "OFF — tap to enable" : "ON — tap to disable"}</span>
+            </button>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
 export default function AdminPage() {
   const [, setLocation] = useLocation();
   const utils = trpc.useUtils();
@@ -265,7 +465,10 @@ export default function AdminPage() {
   });
 
   const valid = useMemo(() => {
-    const vals = Object.values(settings);
+    const vals: number[] = [
+      settings.startingBalance, settings.minStake, settings.maxStake, settings.refillAmount,
+      settings.refillThreshold, settings.fishingSessionSeconds, settings.animationSpeed, settings.profitFactor,
+    ];
     return vals.every(Number.isFinite)
       && settings.startingBalance >= 100 && settings.startingBalance <= 100_000
       && settings.minStake >= 1 && settings.minStake <= 1_000
@@ -279,6 +482,13 @@ export default function AdminPage() {
   const isDirty = Boolean(settingsQ.data && JSON.stringify(settings) !== JSON.stringify(settingsQ.data.settings));
   const busy = saveMut.isPending || resetMut.isPending;
   const update = (key: FieldKey, value: number) => setSettings((current) => ({ ...current, [key]: value }));
+  const toggleGame = (id: GameId, enabled: boolean) =>
+    setSettings((current) => ({
+      ...current,
+      disabledGames: enabled
+        ? current.disabledGames.filter((g) => g !== id)
+        : [...current.disabledGames, id],
+    }));
 
   if (meQ.isPending) {
     return <PageShell onBack={() => setLocation("/")}><p className="text-center text-sm text-slate-400">Checking owner access…</p></PageShell>;
@@ -325,12 +535,15 @@ export default function AdminPage() {
 
         <PaymentReviews />
 
+        <UsersPanel currentUserId={meQ.data.id} />
+
         {settingsQ.isPending ? <div className="rounded-2xl border border-white/10 bg-white/5 p-5 text-sm text-slate-400">Loading server settings…</div>
           : settingsQ.isError ? <div role="alert" className="rounded-2xl border border-rose-400/30 bg-rose-500/10 p-5 text-sm text-rose-200">Could not load owner settings: {settingsQ.error.message}</div>
             : <>
               <FieldGroup title="Virtual-points economy" description="New-wallet balance, shared stake limits, and daily refill policy." fields={ECONOMY_FIELDS} settings={settings} onChange={update} />
               <FieldGroup title="Game timing and feel" description="Fishing duration is server-enforced. Presentation speed changes only client-side animation timing." fields={GAME_FIELDS} settings={settings} onChange={update} />
               <FieldGroup title="Published payout disclosure" description="The factor is visible to every player and applies only to winning profit portions, never to random outcomes." fields={PRIZE_FIELDS} settings={settings} onChange={update} />
+              <GamesPanel disabledGames={settings.disabledGames ?? []} onToggle={toggleGame} />
 
               <div className="rounded-2xl border border-sky-300/20 bg-sky-500/[0.07] p-4 text-xs leading-relaxed text-sky-100/80">
                 <b className="text-sky-100">Fair-play boundary:</b> game results remain generated on the server. This panel cannot select winners, target a player, or secretly change chance. The published profit factor is displayed in the player game view. Settings changes apply to new rounds; active Crash, Fishing, and Blackjack rounds keep the factor they started with.

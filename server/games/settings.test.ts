@@ -29,3 +29,24 @@ describe("published profit factor", () => {
     expect(scaleDirectPrize(0, 1.5)).toBe(0);
   });
 });
+
+import { GAME_IDS, isGameEnabled } from "./settings";
+
+describe("game on/off settings", () => {
+  it("lists all 32 game keys", () => {
+    expect(GAME_IDS.length).toBe(32);
+    expect(new Set(GAME_IDS).size).toBe(32);
+  });
+
+  it("defaults every game to enabled and honors disabledGames", () => {
+    expect(DEFAULT_ARCADE_SETTINGS.disabledGames).toEqual([]);
+    expect(isGameEnabled(DEFAULT_ARCADE_SETTINGS, "crash")).toBe(true);
+    expect(isGameEnabled({ ...DEFAULT_ARCADE_SETTINGS, disabledGames: ["crash"] }, "crash")).toBe(false);
+    expect(isGameEnabled({ ...DEFAULT_ARCADE_SETTINGS, disabledGames: ["crash"] }, "slots")).toBe(true);
+  });
+
+  it("accepts a disabledGames list and rejects unknown game keys", () => {
+    expect(arcadeSettingsSchema.safeParse({ ...DEFAULT_ARCADE_SETTINGS, disabledGames: ["slots", "mines"] }).success).toBe(true);
+    expect(arcadeSettingsSchema.safeParse({ ...DEFAULT_ARCADE_SETTINGS, disabledGames: ["not-a-game"] }).success).toBe(false);
+  });
+});

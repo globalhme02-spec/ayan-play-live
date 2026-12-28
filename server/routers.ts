@@ -1,26 +1,34 @@
+import { COOKIE_NAME } from "@shared/const";
+import { getSessionCookieOptions } from "./_core/cookies";
+import { systemRouter } from "./_core/systemRouter";
 import { publicProcedure, router } from "./_core/trpc";
 import { adminRouter } from "./admin/router";
-import { fromNodeHeaders } from "better-auth/node";
-import { auth } from "./_core/auth";
 import { gamesRouter } from "./games/router";
 import { paymentsRouter } from "./payments/router";
 
 export const appRouter = router({
+    // if you need to use socket.io, read and register route in server/_core/index.ts, all api should start with '/api/' so that the gateway can route correctly
+  system: systemRouter,
   games: gamesRouter,
   payments: paymentsRouter,
   admin: adminRouter,
   auth: router({
-    me: publicProcedure.query((opts) => opts.ctx.user),
-    logout: publicProcedure.mutation(async ({ ctx }) => {
-      // Delegate to Better Auth so the session row + cookie are cleared too.
-      try {
-        await auth.api.signOut({ headers: fromNodeHeaders(ctx.req.headers) });
-      } catch {
-        // No active Better Auth session is fine: logout stays idempotent.
-      }
-      return { success: true } as const;
+    me: publicProcedure.query(opts => opts.ctx.user),
+    logout: publicProcedure.mutation(({ ctx }) => {
+      const cookieOptions = getSessionCookieOptions(ctx.req);
+      ctx.res.clearCookie(COOKIE_NAME, { ...cookieOptions, maxAge: -1 });
+      return {
+        success: true,
+      } as const;
     }),
   }),
+
+  // TODO: add feature routers here, e.g.
+  // todo: router({
+  //   list: protectedProcedure.query(({ ctx }) =>
+  //     db.getUserTodos(ctx.user.id)
+  //   ),
+  // }),
 });
 
 export type AppRouter = typeof appRouter;

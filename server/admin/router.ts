@@ -13,6 +13,14 @@ import {
   listRecentAudit,
   reviewPaymentRequest,
 } from "../payments/service";
+import {
+  AdminUsersError,
+  adjustBalance,
+  listAdminAudit,
+  listUsersForAdmin,
+  resetAccount,
+  setUserStatus,
+} from "./users";
 
 function mapReviewError(error: unknown): never {
   if (error instanceof PaymentError) {
@@ -23,6 +31,21 @@ function mapReviewError(error: unknown): never {
   }
   throw error;
 }
+
+function mapAdminUsersError(error: unknown): never {
+  if (error instanceof AdminUsersError) {
+    throw new TRPCError({
+      code: error.code === "CONFLICT" ? "CONFLICT" : error.code === "NOT_FOUND" ? "NOT_FOUND" : "BAD_REQUEST",
+      message: error.message,
+    });
+  }
+  throw error;
+}
+
+const userIdInput = z.object({
+  userId: z.number().int().positive(),
+  note: z.string().trim().max(240).optional(),
+});
 
 export const adminRouter = router({
   settings: router({
@@ -76,6 +99,63 @@ export const adminRouter = router({
         action: a.action,
         trxId: a.trxId,
         amountPoints: a.amountPoints,
+        note: a.note ?? null,
+        createdAt: a.createdAt,
+      }));
+    }),
+  }),
+  users: router({
+    list: adminProcedure.query(async () => {
+      const rows = await listUsersForAdmin(100);
+      return rows.map((r) => ({
+        id: r.id,
+        name: r.name ?? null,
+        email: r.email ?? null,
+        role: r.role,
+        status: r.status,
+        balance: r.balance,
+        createdAt: r.createdAt,
+        lastSignedIn: r.lastSignedIn,
+      }));
+    }),
+    setStatus: adminProcedure
+      .input(userIdInput.extend({ status: z.enum(["active", "suspended"]) }))
+      .mutation(async ({ ctx, input }) => {
+        try {
+          return await setUserStatus(ctx.user.id, input.userId, input.status, input.note ?? null);
+        } catch (error) {
+          mapAdminUsersError(error);
+        }
+      }),
+    adjustBalance: adminProcedure
+      .input(userIdInput.extend({
+        deltaPoints: z.number().int().refine((v) => v !== 0, { message: "Adjustment cannot be zero." }),
+      }))
+      .mutation(async ({ ctx, input }) => {
+        try {
+          return await adjustBalance(ctx.user.id, input.userId, input.deltaPoints, input.note ?? null);
+        } catch (error) {
+          mapAdminUsersError(error);
+        }
+      }),
+    resetAccount: adminProcedure
+      .input(userIdInput)
+      .mutation(async ({ ctx, input }) => {
+        try {
+          return await resetAccount(ctx.user.id, input.userId, input.note ?? null);
+        } catch (error) {
+          mapAdminUsersError(error);
+        }
+      }),
+    audit: adminProcedure.query(async () => {
+      const rows = await listAdminAudit(50);
+      return rows.map((a) => ({
+        id: a.id,
+        actorUserId: a.actorUserId,
+        targetUserId: a.targetUserId,
+        action: a.action,
+        amountPoints: a.amountPoints,
+        balanceAfter: a.balanceAfter ?? null,
         note: a.note ?? null,
         createdAt: a.createdAt,
       }));

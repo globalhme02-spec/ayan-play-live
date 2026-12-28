@@ -1,6 +1,6 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { getDb } from "../db";
-import { blackjackHands, gameRounds, wallets } from "../../drizzle/schema";
+import { blackjackHands, gameRounds, walletLedger, wallets } from "../../drizzle/schema";
 import { DEFAULT_ARCADE_SETTINGS, getArcadeSettings, scaleGrossPayout, type ArcadeSettings } from "./settings";
 
 export const STARTING_BALANCE = DEFAULT_ARCADE_SETTINGS.startingBalance;
@@ -40,16 +40,25 @@ export async function debitStake(userId: number, stake: number, suppliedSettings
     throw new Error(`Stake must be between ${settings.minStake} and ${settings.maxStake} points`);
   }
   await ensureWallet(userId);
-  // Atomic relative debit guarded by sufficient balance: concurrent requests
-  // cannot both spend the same points or drive the balance negative.
-  const result = await db.update(wallets)
-    .set({ balance: sql`${wallets.balance} - ${stake}` })
-    .where(and(eq(wallets.userId, userId), sql`${wallets.balance} >= ${stake}`));
-  const header = Array.isArray(result) ? result[0] : result;
-  if ((header as { affectedRows?: number } | null)?.affectedRows !== 1) {
-    throw new Error("Not enough points — claim a daily refill");
-  }
-  return getBalance(userId);
+  // Atomic relative debit guarded by sufficient balance. The ledger row and
+  // cached projection are committed together, so concurrent requests cannot
+  // double-spend or create a balance change without an audit entry.
+  return db.transaction(async (tx) => {
+    const result = await tx.update(wallets)
+      .set({ balance: sql`${wallets.balance} - ${stake}` })
+      .where(and(eq(wallets.userId, userId), sql`${wallets.balance} >= ${stake}`));
+    const header = Array.isArray(result) ? result[0] : result;
+    if ((header as { affectedRows?: number } | null)?.affectedRows !== 1) {
+      throw new Error("Not enough points — claim a daily refill");
+    }
+    const rows = await tx.select().from(wallets).where(eq(wallets.userId, userId)).limit(1);
+    const balance = rows[0]?.balance ?? 0;
+    await tx.insert(walletLedger).values({
+      userId, entryType: "DEBIT", amountPoints: stake, balanceAfter: balance,
+      reference: `stake:${userId}:${Date.now()}`, note: "Virtual game stake",
+    });
+    return balance;
+  });
 }
 
 /** Credit payout (may be 0) and return new balance. */
@@ -58,12 +67,22 @@ export async function creditPayout(userId: number, payout: number): Promise<numb
   if (!db) throw new Error("Database is not available");
   await ensureWallet(userId);
   const amount = Math.max(0, Math.floor(payout));
-  if (amount > 0) {
-    await db.update(wallets)
-      .set({ balance: sql`${wallets.balance} + ${amount}` })
-      .where(eq(wallets.userId, userId));
-  }
-  return getBalance(userId);
+  return db.transaction(async (tx) => {
+    if (amount > 0) {
+      await tx.update(wallets)
+        .set({ balance: sql`${wallets.balance} + ${amount}` })
+        .where(eq(wallets.userId, userId));
+    }
+    const rows = await tx.select().from(wallets).where(eq(wallets.userId, userId)).limit(1);
+    const balance = rows[0]?.balance ?? 0;
+    if (amount > 0) {
+      await tx.insert(walletLedger).values({
+        userId, entryType: "CREDIT", amountPoints: amount, balanceAfter: balance,
+        reference: `payout:${userId}:${Date.now()}`, note: "Virtual game payout",
+      });
+    }
+    return balance;
+  });
 }
 
 export async function recordRound(
@@ -92,6 +111,7 @@ export async function settleRound(
   payoutMultiplier: number,
   detail: string,
   suppliedSettings?: ArcadeSettings,
+  roundKey?: string,
 ) {
   const settings = suppliedSettings ?? await getArcadeSettings();
   const basePayout = Math.floor(stake * payoutMultiplier);
@@ -102,9 +122,21 @@ export async function settleRound(
     throw new Error(`Stake must be between ${settings.minStake} and ${settings.maxStake} points`);
   }
   await ensureWallet(userId);
-  // One transaction: debit + credit + history either all land or none do,
-  // so a retry/switch can never double-count or lose a settled round.
-  const balance = await db.transaction(async (tx) => {
+  const key = roundKey?.trim().slice(0, 128) || undefined;
+  // One transaction: debit + credit + history either all land or none do.
+  // A caller that supplies the same roundKey on retry gets the existing result
+  // instead of a second debit; the unique DB index also closes the race between
+  // two concurrent requests carrying the same key.
+  try {
+    const balance = await db.transaction(async (tx) => {
+    if (key) {
+      const existing = await tx.select().from(gameRounds)
+        .where(and(eq(gameRounds.userId, userId), eq(gameRounds.roundKey, key))).limit(1);
+      if (existing[0]) {
+        const current = await tx.select().from(wallets).where(eq(wallets.userId, userId)).limit(1);
+        return current[0]?.balance ?? 0;
+      }
+    }
     const debited = await tx.update(wallets)
       .set({ balance: sql`${wallets.balance} - ${stake}` })
       .where(and(eq(wallets.userId, userId), sql`${wallets.balance} >= ${stake}`));
@@ -124,12 +156,34 @@ export async function settleRound(
       stake,
       payout: Math.floor(payout),
       detail: detail.slice(0, 500),
+      roundKey: key,
     });
     const rows = await tx.select().from(wallets).where(eq(wallets.userId, userId)).limit(1);
     next = rows[0].balance;
+    await tx.insert(walletLedger).values({
+      userId, entryType: "DEBIT", amountPoints: stake, balanceAfter: next - payout,
+      reference: `round:${userId}:${game}:${Date.now()}`, note: `${game} stake`,
+    });
+    if (payout > 0) {
+      await tx.insert(walletLedger).values({
+        userId, entryType: "CREDIT", amountPoints: payout, balanceAfter: next,
+        reference: `round:${userId}:${game}:${Date.now()}:payout`, note: `${game} payout`,
+      });
+    }
     return next;
-  });
-  return { payout, balance };
+    });
+    return { payout, balance };
+  } catch (error) {
+    // If a concurrent retry won the unique roundKey insert, expose the
+    // committed result and current balance rather than charging twice.
+    if (key && typeof error === "object" && error !== null &&
+      ((error as { code?: unknown }).code === "ER_DUP_ENTRY" || (error as { errno?: unknown }).errno === 1062)) {
+      const existing = await db.select().from(gameRounds)
+        .where(and(eq(gameRounds.userId, userId), eq(gameRounds.roundKey, key))).limit(1);
+      if (existing[0]) return { payout: existing[0].payout, balance: await getBalance(userId) };
+    }
+    throw error;
+  }
 }
 
 export async function claimRefill(userId: number) {
@@ -140,21 +194,28 @@ export async function claimRefill(userId: number) {
   const today = todayKey();
   // Atomic compare-and-set on (not refilled today AND below threshold):
   // double-clicks/retries can only ever grant the refill once.
-  const result = await db.update(wallets)
-    .set({ balance: sql`${wallets.balance} + ${settings.refillAmount}`, lastRefillDate: today })
-    .where(and(
-      eq(wallets.userId, userId),
-      sql`(${wallets.lastRefillDate} IS NULL OR ${wallets.lastRefillDate} <> ${today})`,
-      sql`${wallets.balance} < ${settings.refillThreshold}`,
-    ));
-  const header = Array.isArray(result) ? result[0] : result;
-  if ((header as { affectedRows?: number } | null)?.affectedRows !== 1) {
-    const wallet = await ensureWallet(userId);
-    if (wallet.lastRefillDate === today) throw new Error("Daily refill already claimed today");
-    throw new Error(`Refill is available when your balance drops below ${settings.refillThreshold.toLocaleString()}`);
-  }
-  const balance = await getBalance(userId);
-  return { balance, amount: settings.refillAmount };
+  return db.transaction(async (tx) => {
+    const result = await tx.update(wallets)
+      .set({ balance: sql`${wallets.balance} + ${settings.refillAmount}`, lastRefillDate: today })
+      .where(and(
+        eq(wallets.userId, userId),
+        sql`(${wallets.lastRefillDate} IS NULL OR ${wallets.lastRefillDate} <> ${today})`,
+        sql`${wallets.balance} < ${settings.refillThreshold}`,
+      ));
+    const header = Array.isArray(result) ? result[0] : result;
+    if ((header as { affectedRows?: number } | null)?.affectedRows !== 1) {
+      const wallet = await ensureWallet(userId);
+      if (wallet.lastRefillDate === today) throw new Error("Daily refill already claimed today");
+      throw new Error(`Refill is available when your balance drops below ${settings.refillThreshold.toLocaleString()}`);
+    }
+    const rows = await tx.select().from(wallets).where(eq(wallets.userId, userId)).limit(1);
+    const balance = rows[0]?.balance ?? 0;
+    await tx.insert(walletLedger).values({
+      userId, entryType: "BONUS", amountPoints: settings.refillAmount, balanceAfter: balance,
+      reference: `refill:${userId}:${today}`, note: "Daily virtual-points refill",
+    });
+    return { balance, amount: settings.refillAmount };
+  });
 }
 
 export async function getHistory(userId: number, limit = 30) {

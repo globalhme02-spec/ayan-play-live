@@ -1,9 +1,6 @@
 import type { CreateExpressContextOptions } from "@trpc/server/adapters/express";
-import type { User } from "../../drizzle/schema";
-import { fromNodeHeaders } from "better-auth/node";
-import { auth, syncAppUser } from "./auth";
-
-export type AuthenticatedUser = User;
+import { sdk, type AuthenticatedUser } from "./sdk";
+import { getBetterAuthSession } from "./auth";
 
 export type TrpcContext = {
   req: CreateExpressContextOptions["req"];
@@ -12,29 +9,24 @@ export type TrpcContext = {
 };
 
 export async function createContext(
-  opts: CreateExpressContextOptions,
+  opts: CreateExpressContextOptions
 ): Promise<TrpcContext> {
   let user: AuthenticatedUser | null = null;
 
   try {
-    const session = await auth.api.getSession({ headers: fromNodeHeaders(opts.req.headers) });
-    if (session?.user) {
-      const appUser = await syncAppUser({
-        id: session.user.id,
-        email: session.user.email,
-        name: session.user.name,
-        username: (session.user as { username?: string | null }).username ?? null,
-        displayUsername:
-          (session.user as { displayUsername?: string | null }).displayUsername ?? null,
-      });
-      // Suspended accounts are treated as signed out everywhere.
-      user = appUser && appUser.status !== "suspended" ? appUser : null;
-    }
+    user = await getBetterAuthSession(opts.req);
   } catch (error) {
-    // Authentication is optional for public procedures.
-    console.error("[Auth] Session resolution failed:", error);
-    user = null;
+    // Better Auth is the supported credential session. Keep the legacy OAuth
+    // path available for existing users while deployments migrate sessions.
+    try {
+      user = await sdk.authenticateRequest(opts.req);
+    } catch {
+      // Authentication is optional for public procedures.
+      user = null;
+    }
   }
+
+  if (user?.status === "suspended") user = null;
 
   return {
     req: opts.req,

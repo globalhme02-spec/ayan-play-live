@@ -1,7 +1,8 @@
 import { and, eq, isNull } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2/promise";
-import { InsertUser, users } from "../drizzle/schema";
+import { authLoginControls, InsertUser, users } from "../drizzle/schema";
+import { ENV } from './_core/env';
 
 // The managed database closes a connection after about 340 seconds without
 // traffic, and TCP keep-alive does not prevent it. Keep this pool when changing
@@ -58,17 +59,6 @@ export async function getDb() {
       console.warn("[Database] Failed to connect:", error);
       _db = null;
     }
-  }
-  return _db;
-}
-
-/** Synchronous accessor for adapters (Better Auth) that need the instance now. */
-export function getDbOrThrow() {
-  if (!_db) {
-    if (!process.env.DATABASE_URL) {
-      throw new Error("DATABASE_URL is required");
-    }
-    _db = createDb(process.env.DATABASE_URL);
   }
   return _db;
 }
@@ -137,6 +127,14 @@ function buildUserWrite(user: InsertUser): {
   if (user.role !== undefined) {
     values.role = user.role;
     updateSet.role = user.role;
+  } else if (user.openId === ENV.ownerOpenId) {
+    values.role = 'admin';
+    updateSet.role = 'admin';
+  }
+
+  if (user.status !== undefined) {
+    values.status = user.status;
+    updateSet.status = user.status;
   }
 
   if (!values.lastSignedIn) {
@@ -219,4 +217,48 @@ export async function updateUserTeamRole(
   return { updated: getAffectedRows(result) === 1 };
 }
 
-// TODO: add feature queries here as your schema grows.
+/** Map a Better Auth credential identity to the existing app user and wallet model. */
+export async function syncBetterAuthUser(input: {
+  id: string;
+  name: string;
+  email: string;
+  role?: string | null;
+}): Promise<Awaited<ReturnType<typeof getUserByOpenId>> | null> {
+  const role = input.role?.toUpperCase() === "ADMIN" ? "admin" : "user";
+  await upsertUser({
+    openId: `ba:${input.id}`,
+    name: input.name,
+    email: input.email,
+    loginMethod: "better-auth",
+    role,
+    status: "active",
+    lastSignedIn: new Date(),
+  });
+  return (await getUserByOpenId(`ba:${input.id}`)) ?? null;
+}
+
+export async function getLoginControl(identifier: string) {
+  const db = await getDb();
+  if (!db) return undefined;
+  const rows = await db.select().from(authLoginControls).where(eq(authLoginControls.identifier, identifier)).limit(1);
+  return rows[0];
+}
+
+export async function recordFailedLogin(identifier: string) {
+  const db = await getDb();
+  if (!db) return;
+  const current = await getLoginControl(identifier);
+  const failedAttempts = (current?.failedAttempts ?? 0) + 1;
+  const lockedUntil = failedAttempts >= 5 ? new Date(Date.now() + 15 * 60_000) : null;
+  if (current) {
+    await db.update(authLoginControls).set({ failedAttempts, lockedUntil, updatedAt: new Date() }).where(eq(authLoginControls.identifier, identifier));
+  } else {
+    await db.insert(authLoginControls).values({ identifier, failedAttempts, lockedUntil });
+  }
+}
+
+export async function clearLoginControl(identifier: string) {
+  const db = await getDb();
+  if (!db) return;
+  await db.update(authLoginControls).set({ failedAttempts: 0, lockedUntil: null, updatedAt: new Date() }).where(eq(authLoginControls.identifier, identifier));
+}

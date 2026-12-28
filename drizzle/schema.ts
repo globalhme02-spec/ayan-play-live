@@ -1,10 +1,8 @@
-import { bigint, float, int, mysqlEnum, mysqlTable, text, timestamp, varchar } from "drizzle-orm/mysql-core";
+import { bigint, boolean, float, index, int, mysqlEnum, mysqlTable, text, timestamp, unique, varchar } from "drizzle-orm/mysql-core";
 
 /**
- * App user table (gameplay identity). Authentication itself is handled by
- * Better Auth (auth_user / auth_account / auth_session below); this table
- * keeps the stable numeric id that wallets, rounds, ledger and audit rows
- * reference, plus the site role (`user` / `admin`).
+ * Core user table backing auth flow.
+ * Extend this file with additional tables as your product grows.
  * Columns use camelCase to match both database fields and generated types.
  */
 export const users = mysqlTable("users", {
@@ -13,12 +11,12 @@ export const users = mysqlTable("users", {
    * Use this for relations between tables.
    */
   id: int("id").autoincrement().primaryKey(),
-  /** Better Auth user id (auth_user.id) for this player. Unique per user. */
+  /** Manus OAuth identifier (openId) returned from the OAuth callback. Unique per user. */
   openId: varchar("openId", { length: 64 }).notNull().unique(),
   name: text("name"),
   email: varchar("email", { length: 320 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
-  /** Auth provider that created the account (for example "credential"). */
+  /** Current Manus team role, separate from this site's role. */
   teamRole: varchar("teamRole", { length: 64 }),
   role: mysqlEnum("role", ["user", "admin"]).default("user").notNull(),
   status: mysqlEnum("status", ["active", "suspended"]).default("active").notNull(),
@@ -42,6 +40,20 @@ export const wallets = mysqlTable("wallets", {
 
 export type Wallet = typeof wallets.$inferSelect;
 
+/** Append-only virtual wallet ledger. Wallet balance is a cached projection; every change is recorded here. */
+export const walletLedger = mysqlTable("wallet_ledger", {
+  id: int("id").autoincrement().primaryKey(),
+  userId: int("userId").notNull(),
+  entryType: mysqlEnum("entryType", ["DEBIT", "CREDIT", "BONUS", "ADJUSTMENT", "LOCK", "UNLOCK"]).notNull(),
+  amountPoints: int("amountPoints").notNull(),
+  balanceAfter: int("balanceAfter").notNull(),
+  reference: varchar("reference", { length: 96 }).notNull(),
+  note: varchar("note", { length: 240 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+});
+
+export type WalletLedgerEntry = typeof walletLedger.$inferSelect;
+
 /** Every settled game round. */
 export const gameRounds = mysqlTable("game_rounds", {
   id: int("id").autoincrement().primaryKey(),
@@ -50,6 +62,8 @@ export const gameRounds = mysqlTable("game_rounds", {
   stake: int("stake").notNull(),
   payout: int("payout").notNull().default(0),
   detail: text("detail"),
+  /** Optional client-supplied idempotency key; duplicate retries cannot create a second round. */
+  roundKey: varchar("roundKey", { length: 128 }).unique(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 });
 
@@ -94,6 +108,8 @@ export const paymentRequests = mysqlTable("payment_requests", {
   amountPoints: int("amountPoints").notNull(),
   trxId: varchar("trxId", { length: 32 }).notNull().unique(),
   note: varchar("note", { length: 200 }),
+  /** Withdrawals reserve points at submission; rejection reverses the hold atomically. */
+  fundsLocked: int("fundsLocked").default(0).notNull(),
   status: mysqlEnum("status", ["PENDING", "APPROVED", "REJECTED"]).default("PENDING").notNull(),
   reviewedBy: int("reviewedBy"),
   reviewedAt: timestamp("reviewedAt"),
@@ -133,62 +149,57 @@ export const paymentAuditLog = mysqlTable("payment_audit_log", {
 
 export type PaymentAuditEntry = typeof paymentAuditLog.$inferSelect;
 
-/**
- * Better Auth tables (email + password + username plugin).
- * Table and column names follow the Better Auth Drizzle adapter defaults
- * used by migration 0004_better_auth.sql. Passwords are stored only as
- * Better Auth password hashes in auth_account.password.
- */
+/** Better Auth user records. Credential passwords are stored only in the account table by Better Auth. */
 export const authUser = mysqlTable("auth_user", {
   id: varchar("id", { length: 36 }).primaryKey(),
   name: varchar("name", { length: 255 }).notNull(),
   email: varchar("email", { length: 255 }).notNull().unique(),
-  emailVerified: varchar("email_verified", { length: 8 }).notNull().default("0"),
+  emailVerified: boolean("email_verified").default(false).notNull(),
   image: text("image"),
-  createdAt: timestamp("created_at", { mode: "string" }).defaultNow().notNull(),
-  updatedAt: timestamp("updated_at", { mode: "string" }).defaultNow().onUpdateNow().notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
   username: varchar("username", { length: 255 }).unique(),
   displayUsername: text("display_username"),
-  role: varchar("role", { length: 16 }).notNull().default("USER"),
+  role: varchar("role", { length: 16 }).default("USER").notNull(),
 });
+
+export const authSession = mysqlTable("auth_session", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  expiresAt: timestamp("expires_at").notNull(),
+  token: varchar("token", { length: 255 }).notNull().unique(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+  ipAddress: text("ip_address"),
+  userAgent: text("user_agent"),
+  userId: varchar("user_id", { length: 36 }).notNull().references(() => authUser.id, { onDelete: "cascade" }),
+}, (table) => [index("auth_session_user_idx").on(table.userId)]);
 
 export const authAccount = mysqlTable("auth_account", {
   id: varchar("id", { length: 36 }).primaryKey(),
   accountId: text("account_id").notNull(),
   providerId: text("provider_id").notNull(),
-  userId: varchar("user_id", { length: 36 }).notNull(),
+  userId: varchar("user_id", { length: 36 }).notNull().references(() => authUser.id, { onDelete: "cascade" }),
   accessToken: text("access_token"),
   refreshToken: text("refresh_token"),
   idToken: text("id_token"),
-  accessTokenExpiresAt: timestamp("access_token_expires_at", { mode: "string" }),
-  refreshTokenExpiresAt: timestamp("refresh_token_expires_at", { mode: "string" }),
+  accessTokenExpiresAt: timestamp("access_token_expires_at"),
+  refreshTokenExpiresAt: timestamp("refresh_token_expires_at"),
   scope: text("scope"),
   password: text("password"),
-  createdAt: timestamp("created_at", { mode: "string" }).defaultNow().notNull(),
-  updatedAt: timestamp("updated_at", { mode: "string" }).defaultNow().onUpdateNow().notNull(),
-});
-
-export const authSession = mysqlTable("auth_session", {
-  id: varchar("id", { length: 36 }).primaryKey(),
-  expiresAt: timestamp("expires_at", { mode: "string" }).notNull(),
-  token: varchar("token", { length: 255 }).notNull().unique(),
-  createdAt: timestamp("created_at", { mode: "string" }).defaultNow().notNull(),
-  updatedAt: timestamp("updated_at", { mode: "string" }).defaultNow().onUpdateNow().notNull(),
-  ipAddress: text("ip_address"),
-  userAgent: text("user_agent"),
-  userId: varchar("user_id", { length: 36 }).notNull(),
-});
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+}, (table) => [index("auth_account_user_idx").on(table.userId)]);
 
 export const authVerification = mysqlTable("auth_verification", {
   id: varchar("id", { length: 36 }).primaryKey(),
-  identifier: text("identifier").notNull(),
+  identifier: varchar("identifier", { length: 255 }).notNull(),
   value: text("value").notNull(),
-  expiresAt: timestamp("expires_at", { mode: "string" }).notNull(),
-  createdAt: timestamp("created_at", { mode: "string" }).defaultNow().notNull(),
-  updatedAt: timestamp("updated_at", { mode: "string" }).defaultNow().onUpdateNow().notNull(),
-});
+  expiresAt: timestamp("expires_at").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
+}, (table) => [index("auth_verification_identifier_idx").on(table.identifier)]);
 
-/** Database-backed rate-limit rows for Better Auth (see migration 0004). */
+/** Database-backed Better Auth rate limit storage. */
 export const authRateLimit = mysqlTable("auth_rate_limit", {
   id: varchar("id", { length: 36 }).primaryKey(),
   key: varchar("key", { length: 255 }).notNull().unique(),
@@ -196,24 +207,34 @@ export const authRateLimit = mysqlTable("auth_rate_limit", {
   lastRequest: bigint("last_request", { mode: "number" }).notNull(),
 });
 
-/** Server-owned failed-password counter / lockout for credential sign-in. */
+/** Server-owned failed credential sign-in counter. It contains no password, PIN or OTP. */
 export const authLoginControls = mysqlTable("auth_login_controls", {
   id: int("id").autoincrement().primaryKey(),
   identifier: varchar("identifier", { length: 255 }).notNull().unique(),
   failedAttempts: int("failed_attempts").notNull().default(0),
-  lockedUntil: timestamp("locked_until", { mode: "string" }),
-  updatedAt: timestamp("updated_at", { mode: "string" }).defaultNow().onUpdateNow().notNull(),
+  lockedUntil: timestamp("locked_until"),
+  updatedAt: timestamp("updated_at").defaultNow().onUpdateNow().notNull(),
 });
 
-/**
- * Owner ADMIN identity binding. A Better Auth account whose email AND
- * username match a row here (and whose password verifies) receives the app
- * `admin` role. Seeded by migration 0004; never grant admin from the client.
- */
+/** Owner identity binding. The binding has no credential material and cannot be supplied by a client. */
 export const adminIdentityBindings = mysqlTable("admin_identity_bindings", {
   id: int("id").autoincrement().primaryKey(),
   email: varchar("email", { length: 320 }).notNull(),
   username: varchar("username", { length: 255 }).notNull(),
-  role: mysqlEnum("role", ["ADMIN"]).notNull().default("ADMIN"),
-  createdAt: timestamp("created_at", { mode: "string" }).defaultNow().notNull(),
+  role: mysqlEnum("role", ["ADMIN"]).default("ADMIN").notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [unique("admin_identity_email_username_uq").on(table.email, table.username)]);
+
+/** Append-only admin account/balance audit trail. No credential material is ever stored here. */
+export const adminAuditLog = mysqlTable("admin_audit_log", {
+  id: int("id").autoincrement().primaryKey(),
+  actorUserId: int("actorUserId").notNull(),
+  targetUserId: int("targetUserId").notNull(),
+  action: mysqlEnum("action", ["USER_SUSPENDED", "USER_UNSUSPENDED", "BALANCE_ADJUSTED", "ACCOUNT_RESET"]).notNull(),
+  amountPoints: int("amountPoints").default(0).notNull(),
+  balanceAfter: int("balanceAfter"),
+  note: varchar("note", { length: 240 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
 });
+
+export type AdminAuditEntry = typeof adminAuditLog.$inferSelect;

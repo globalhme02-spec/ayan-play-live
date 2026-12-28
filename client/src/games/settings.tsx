@@ -1,5 +1,15 @@
 import { createContext, useContext, type PropsWithChildren } from "react";
 
+/** All playable game keys shared with the server settings (32 games). */
+export const GAME_IDS = [
+  "crash", "slots", "fishing", "wheel", "reaction", "roulette", "blackjack", "baccarat",
+  "dice", "keno", "mines", "plinko", "dragontiger", "andarbahar", "teenpatti",
+  "coinflip", "hilo", "sicbo", "limbo", "towers", "keno80", "war", "sevenupdown",
+  "colorwheel", "numberrush", "diceroll", "fruitslots", "hilodice", "cardmatch",
+  "treasure", "targetshot", "lucky7",
+] as const;
+export type GameId = (typeof GAME_IDS)[number];
+
 export type PublicGameSettings = {
   startingBalance: number;
   minStake: number;
@@ -9,6 +19,8 @@ export type PublicGameSettings = {
   fishingSessionSeconds: number;
   animationSpeed: number;
   profitFactor: number;
+  /** Game keys the owner switched off (server-enforced). Empty = all enabled. */
+  disabledGames: GameId[];
 };
 
 export const DEFAULT_PUBLIC_GAME_SETTINGS: PublicGameSettings = {
@@ -20,6 +32,7 @@ export const DEFAULT_PUBLIC_GAME_SETTINGS: PublicGameSettings = {
   fishingSessionSeconds: 30,
   animationSpeed: 1,
   profitFactor: 1,
+  disabledGames: [],
 };
 
 const PublicSettingsContext = createContext<PublicGameSettings>(DEFAULT_PUBLIC_GAME_SETTINGS);

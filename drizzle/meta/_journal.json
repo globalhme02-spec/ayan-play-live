@@ -33,8 +33,22 @@
     {
       "idx": 4,
       "version": "5",
-      "when": 1798380200000,
+      "when": 1798392770571,
       "tag": "0004_better_auth",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "5",
+      "when": 1798392770573,
+      "tag": "0005_admin_controls",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "5",
+      "when": 1798392770574,
+      "tag": "0006_atomic_ledger",
       "breakpoints": true
     }
   ]

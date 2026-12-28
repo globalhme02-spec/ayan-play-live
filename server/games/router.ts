@@ -19,7 +19,7 @@ import {
   getHistory, loadBlackjackHand, recordRound, saveBlackjackHand, settleRound,
   todayKey,
 } from "./service";
-import { getArcadeSettings, scaleDirectPrize, scaleGrossPayout, type ArcadeSettings } from "./settings";
+import { assertGameEnabled, getArcadeSettings, scaleDirectPrize, scaleGrossPayout, type ArcadeSettings } from "./settings";
 
 const stakeInput = z.object({ stake: z.number().int().min(1).max(10000) });
 
@@ -29,6 +29,7 @@ function fail(message: string): never {
 
 async function settle(userId: number, game: string, stake: number, multiplier: number, detail: string) {
   try {
+    assertGameEnabled(await getArcadeSettings(), game);
     return await settleRound(userId, game, stake, multiplier, detail);
   } catch (e) {
     fail(e instanceof Error ? e.message : "Settlement failed");
@@ -100,6 +101,7 @@ export const gamesRouter = router({
     .input(stakeInput)
     .mutation(async ({ ctx, input }) => {
       const settings = await getArcadeSettings();
+    assertGameEnabled(settings, "reaction");
       if (input.stake < settings.minStake || input.stake > settings.maxStake) {
         fail(`Stake must be between ${settings.minStake} and ${settings.maxStake} points`);
       }
@@ -190,6 +192,7 @@ export const gamesRouter = router({
   // ----- Crash (interactive) -----
   crashStart: protectedProcedure.input(stakeInput).mutation(async ({ ctx, input }) => {
     const settings = await getArcadeSettings();
+    assertGameEnabled(settings, "crash");
     try { await debitStake(ctx.user.id, input.stake, settings); }
     catch (e) { fail(e instanceof Error ? e.message : "Could not place stake"); }
     const id = `${ctx.user.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -230,6 +233,7 @@ export const gamesRouter = router({
   // ----- Fishing (session) -----
   fishingStart: protectedProcedure.input(stakeInput).mutation(async ({ ctx, input }) => {
     const settings = await getArcadeSettings();
+    assertGameEnabled(settings, "fishing");
     try { await debitStake(ctx.user.id, input.stake, settings); }
     catch (e) { fail(e instanceof Error ? e.message : "Could not place stake"); }
     fishSessions.set(ctx.user.id, { userId: ctx.user.id, stake: input.stake, totalPayout: 0, expires: Date.now() + settings.fishingSessionSeconds * 1000, shots: 0, hits: 0, profitFactor: settings.profitFactor });
@@ -263,6 +267,7 @@ export const gamesRouter = router({
     const existing = await loadBlackjackHand(ctx.user.id);
     if (existing) fail("You have an open hand — resume or finish it first");
     const settings = await getArcadeSettings();
+    assertGameEnabled(settings, "blackjack");
     try { await debitStake(ctx.user.id, input.stake, settings); }
     catch (e) { fail(e instanceof Error ? e.message : "Could not place stake"); }
     const deck = buildDeck(4);
@@ -358,6 +363,7 @@ export const gamesRouter = router({
     .input(z.object({ stake: z.number().int().min(1).max(10000), mineCount: z.number().int().min(1).max(24) }))
     .mutation(async ({ ctx, input }) => {
       const settings = await getArcadeSettings();
+    assertGameEnabled(settings, "mines");
       try { await debitStake(ctx.user.id, input.stake, settings); }
       catch (e) { fail(e instanceof Error ? e.message : "Could not place stake"); }
       const mines = placeMines(25, input.mineCount);
